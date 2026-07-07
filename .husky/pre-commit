@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fast commit gate. Lint + types run on every commit; tests are scoped to the
+# changed-file module graph so docs/config commits don't pay the full suite.
+# The COMPLETE test suite runs at pre-push (.husky/pre-push) and in CI.
+# Tradeoff: a test that couples to a change behaviorally but has no import edge
+# to it can pass here yet fail at pre-push/CI. That's intentional — pre-push is
+# the backstop before code leaves the machine.
+npm run lint
+npx tsc --noEmit
+npx vitest run --changed --passWithNoTests

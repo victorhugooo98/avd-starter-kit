@@ -1,0 +1,6 @@
+#!/bin/sh
+# Full safety net before code leaves the machine. pre-commit runs only the
+# changed-file tests (fast); this runs the COMPLETE test suite, catching any
+# test outside that change's module graph before the push reaches the remote.
+# Mirrors CI's Lint / Build / Test gate.
+npm test

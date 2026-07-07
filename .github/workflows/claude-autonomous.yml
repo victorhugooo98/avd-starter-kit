@@ -1,0 +1,287 @@
+name: Autonomous Backlog Worker
+
+# Event-driven autonomous worker. Fires the instant a human adds the `claude-ready`
+# label to an Issue (no polling). Each ready Issue -> one isolated runner -> one PR on
+# `claude/issue-<N>-<slug>`.
+#
+# TWO entry points, both routing through the same gate + work jobs:
+#   - issues: labeled (claude-ready) — the normal human-gated trigger.
+#   - workflow_dispatch (input issue_number) — used by claude-capacity-pump.yml to
+#     re-fire a queued Issue when a slot frees. The pump CANNOT just re-add the
+#     claude-ready label, because a label edit made with GITHUB_TOKEN does NOT
+#     create a new workflow run (GitHub recursion-prevention) — workflow_dispatch
+#     is the documented exception that DOES fire even from GITHUB_TOKEN.
+#
+# Bounded by design:
+#   - concurrency cap (vars.WORKER_CONCURRENCY, default 2) so parallel PRs stay reviewable
+#     and merge-conflict risk stays low (human review throughput is the real ceiling).
+#   - daily ceiling (vars.WORKER_DAILY_MAX, default 15) as a cost backstop.
+#   - kill switch (vars.AUTOMATION_PAUSED == 'true') exits the gate immediately.
+#   - bounded auto-merge (vars.WORKER_AUTOMERGE == 'true', OFF by default): the worker
+#     only ADDS the claude-automerge-ok label. Enabling GitHub auto-merge after a
+#     server-side re-validation is the job of an automerge-guard workflow, which is an
+#     ADVANCED EXTRA not shipped in this starter kit (see workflows/README.md).
+# The gate FAILS CLOSED: any API read error -> defer (do not over-parallelize / over-spend).
+#
+# The over-cap / paused / over-ceiling Issue KEEPS `claude-ready` and is re-driven
+# later by claude-capacity-pump.yml (when a slot frees on PR close). Nothing is lost —
+# it just waits its turn.
+#
+# Same-rules guarantee: the action force-restores CLAUDE.md, .claude/, .husky/ from
+# origin/main each run and auto-loads .claude/settings.json from the `project`
+# settingSource, so the worker always runs the committed canonical rules.
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 'Issue number to work (used by the capacity pump to re-fire a queued Issue)'
+        required: true
+        type: string
+
+# A single workflow can spawn many subagents with no approval prompt in headless
+# mode — a cost-ceiling risk with no human to stop it. ISSUE_NUMBER resolves from
+# whichever trigger fired (label event vs manual/pump dispatch).
+env:
+  CLAUDE_CODE_DISABLE_WORKFLOWS: "1"
+  ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+
+# Same-Issue dedupe only (a double-fire for the same Issue). This is NOT the
+# concurrency cap — the cap (across DIFFERENT issues) is enforced in the gate job
+# below, because GitHub `concurrency:` groups cannot express "max N across different
+# keys". Belt (this group) + suspenders (the gate count + the claude-implementing
+# single-flight label).
+concurrency:
+  group: claude-worker-issue-${{ github.event.issue.number || github.event.inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Label path: only react to `claude-ready`. Dispatch path (pump): always evaluate.
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'claude-ready'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether to run (validate · pause · cap · daily ceiling)
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ env.ISSUE_NUMBER }}
+          WORKER_CONCURRENCY: ${{ vars.WORKER_CONCURRENCY }}
+          WORKER_DAILY_MAX: ${{ vars.WORKER_DAILY_MAX }}
+          AUTOMATION_PAUSED: ${{ vars.AUTOMATION_PAUSED }}
+        run: |
+          set -euo pipefail
+          CAP="${WORKER_CONCURRENCY:-2}"
+          DAILY_MAX="${WORKER_DAILY_MAX:-15}"
+          defer() { echo "::notice::$1"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          # 0) Validate the issue number. The workflow_dispatch input is
+          #    collaborator-influenceable and flows into the agent prompt — reject
+          #    anything non-numeric (prompt-injection guard).
+          case "${ISSUE:-}" in
+            ''|*[!0-9]*) defer "Invalid/empty issue number '${ISSUE:-}' — not running." ;;
+          esac
+
+          # 1) Global kill switch.
+          [ "${AUTOMATION_PAUSED:-}" = "true" ] && defer "AUTOMATION_PAUSED=true — deferring #$ISSUE (keeps claude-ready; re-fired when unpaused)."
+
+          # 2) Concurrency cap. FAIL CLOSED on API error (a safety/cost cap must not
+          #    over-parallelize when the API is unhealthy). Empty result = 0 in-flight.
+          #    In-flight units = distinct UNION of open claude/issue-* PR branches and
+          #    open claude-implementing issues (a unit can appear in either set during
+          #    its lifecycle — union avoids double-counting the overlap).
+          PR_JSON=$(gh pr list --state open --limit 100 --json headRefName) || defer "gh pr list failed — failing closed, deferring #$ISSUE."
+          IMPL_JSON=$(gh issue list --label claude-implementing --state open --limit 100 --json number) || defer "gh issue list failed — failing closed, deferring #$ISSUE."
+          PR_ISSUES=$(echo "$PR_JSON" | jq -r '.[].headRefName | select(startswith("claude/issue-")) | ltrimstr("claude/issue-") | split("-")[0]')
+          IMPL_ISSUES=$(echo "$IMPL_JSON" | jq -r '.[].number')
+          INFLIGHT=$(printf '%s\n%s\n' "$PR_ISSUES" "$IMPL_ISSUES" | awk 'NF' | sort -u | wc -l | tr -d ' ')
+          echo "In-flight worker units: $INFLIGHT (cap $CAP)"
+          [ "$INFLIGHT" -ge "$CAP" ] && defer "Concurrency cap reached ($INFLIGHT >= $CAP) — deferring #$ISSUE. Capacity pump re-fires it when a slot frees."
+
+          # 3) Daily ceiling — worker PRs created today (cost guard; each PR ≈ one action run).
+          #    FAIL CLOSED on error.
+          TODAY=$(date -u +%Y-%m-%d)
+          PR_ALL=$(gh pr list --state all --limit 200 --json headRefName,createdAt) || defer "gh pr list (daily) failed — failing closed, deferring #$ISSUE."
+          USED_TODAY=$(echo "$PR_ALL" | jq "[.[] | select((.headRefName | startswith(\"claude/issue-\")) and (.createdAt >= \"${TODAY}T00:00:00Z\"))] | length")
+          echo "Worker PRs created today: $USED_TODAY (max $DAILY_MAX)"
+          [ "$USED_TODAY" -ge "$DAILY_MAX" ] && defer "Daily ceiling reached ($USED_TODAY >= $DAILY_MAX) — deferring #$ISSUE."
+
+          echo "Gate clear — proceeding to work on #$ISSUE."
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  work:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    # Bound below the reap-stale 3h cutoff so a stuck run is killed BEFORE the reaper
+    # mistakes a still-running claim for a crash (reap protects the claim->PR window
+    # only by timer; the open-PR guard protects post-PR).
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Claude (autonomous worker)
+        uses: anthropics/claude-code-action@v1
+        with:
+          # TODO(kit): provide ONE auth secret for claude-code-action. Either an OAuth
+          # token (Pro/Max subscription billing — generate with `claude setup-token`
+          # locally, store as secret CLAUDE_CODE_OAUTH_TOKEN) OR swap this line for
+          # `anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}` (API-credit billing).
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          show_full_output: true
+          # The capacity pump dispatches this via GITHUB_TOKEN, so the triggering
+          # actor on the dispatch path is github-actions[bot] (NOT claude). Allow both
+          # so pump-driven re-fires are not rejected as "non-human actor".
+          allowed_bots: "github-actions,claude"
+          # max-turns 80: a full autonomous-backlog cycle (read CLAUDE.md + feedback,
+          # implement, npm ci/build/lint/test, fresh-agent adversarial review, commit,
+          # push, PR, comment) is heavier than a single mention iteration.
+          # permission-mode bypassPermissions: the action does NOT reliably apply
+          # .claude/settings.json permissions.allow to Bash in headless `default`
+          # mode — unmatched commands fall through and are denied ("requires approval"),
+          # so the worker can't run gh/git/npm at all. bypassPermissions is the
+          # documented CI-runner mode; irreversible ops stay HARD-denied via
+          # --disallowedTools (deny wins even under bypass) and AskUserQuestion is
+          # blocked (no approver in CI).
+          # TODO(kit): set your preferred model on the `--model` line below (or delete
+          # the line to ride the action default).
+          claude_args: |
+            --model claude-opus-4-8
+            --max-turns 80
+            --permission-mode bypassPermissions
+            --disallowedTools "Bash(git push origin main),Bash(git push origin main:*),Bash(git push origin master),Bash(git push origin master:*),Bash(git push --force:*),Bash(git push --force-with-lease:*),Bash(git reset --hard:*),Bash(git stash:*),Bash(rm -rf:*),AskUserQuestion"
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ env.ISSUE_NUMBER }}
+            AUTOMERGE_ENABLED: ${{ vars.WORKER_AUTOMERGE }}
+
+            You are the autonomous backlog worker. Your contract is
+            `.claude/routines/autonomous-backlog.md` — read it in full and execute it,
+            with the event-driven adaptations below. Use CLAUDE.md + `.claude/feedback/*`
+            as the canonical rules (Phase 0). NOTE: the Actions path overrides the
+            contract's default turn guidance to the 80 turns configured above.
+
+            ## The work item is Issue #${{ env.ISSUE_NUMBER }} — do NOT scan for others
+
+            That Issue IS your work item (a human labeled it claude-ready, or the capacity
+            pump re-fired it). Do NOT run any Issue-discovery / priority sort — that is for
+            a cron-style routine, not this event-driven path. Instead:
+
+            1. Read it:
+               `gh issue view ${{ env.ISSUE_NUMBER }} --repo ${{ github.repository }} --json number,title,body,labels`
+            2. Eligibility gate (comment + exit, do NOT claim, if any fail): it must NOT carry
+               `P0` or `tier:cross-cutting`; it MUST have a valid Problem/Approach/Verification
+               spec stub (REFUSE + swap to claude-blocked if malformed); it must NOT already
+               carry `claude-implementing` or `claude-blocked`, and must have no open
+               `claude/issue-${{ env.ISSUE_NUMBER }}-*` PR.
+            3. Domain-collision check:
+               `gh issue list --label claude-implementing --state open --json number,labels`.
+               If this Issue shares ANY `domain:*` label with an in-flight `claude-implementing`
+               Issue, DEFER: post a one-line comment ("Deferred — domain:<X> conflicts with
+               in-flight #<M>; will retry when it frees") and EXIT WITHOUT claiming (do NOT add
+               claude-implementing). The capacity pump re-drives it.
+               Migration serialization: if any in-flight Issue carries `domain:migration`, defer
+               this Issue too if it carries `domain:migration` (two persisted-state PRs collide
+               on the schema/state version number).
+            4. If eligible and clear, proceed to claim (claude-implementing) and implement.
+
+            ## verify-adversarial gate — your PR body MUST pass it
+
+            verify-adversarial.yml PARSES your PR body's adversarial section. It only accepts the
+            counts as the exact prose line (its own line, all four markers, two spaces between):
+                P0: 0  P1: 0  P2: 0  P3: 0
+            Do NOT paraphrase it — shorthand like "0 P0/P1, 2 P3 notes" CANNOT be parsed and the
+            gate FAILS. Rules:
+            - Counts are NEW findings from THIS change only. Pre-existing / design-acceptable /
+              wontfix observations are NOT findings — describe them in prose and do NOT count them.
+            - List EVERY counted P2/P3 finding as one line in the PR body's "Adversarial Review
+              Summary" section. Do NOT write them to your backlog file — worker PRs are DECOUPLED
+              from the backlog (a hot shared file; parallel worker PRs collide on it). The gate
+              reads the PR body only.
+            - A P0 must be fixed in-diff before commit — never ship a counted, unfixed P0.
+            - If there are no new actionable findings, write `P0: 0  P1: 0  P2: 0  P3: 0`.
+            **NEVER stage or edit your backlog file** — no row flips, no findings rows; your PR
+            touches only its feature/test files. Use the commit + PR-body templates in
+            autonomous-backlog.md VERBATIM — they contain the parseable line.
+
+            ## Auto-merge — ADD THE LABEL ONLY
+
+            When AUTOMERGE_ENABLED above is the literal string `true` AND every guardrail in the
+            routine holds (tier trivial/standard, your adversarial verdict P0=0 AND P1=0, the diff
+            touches none of the hotspot/migration files, no in-flight domain conflict), add the
+            label and STOP — do NOT call `gh pr merge --auto` yourself:
+              `gh pr edit <PR> --add-label claude-automerge-ok`
+            An automerge-guard workflow (ADVANCED EXTRA — not shipped in this starter kit; see
+            workflows/README.md) is meant to re-assert these guardrails SERVER-SIDE and be the
+            SOLE enabler of GitHub auto-merge, only after `verify-adversarial` concludes pass.
+            Without that guard installed, the label is inert (safe default). If AUTOMERGE_ENABLED
+            is not `true` or any guardrail fails, do nothing here; the PR waits for human merge.
+            NEVER `git push origin main` (denied).
+
+            ## Unattended CI execution (no human is watching this session)
+
+            - `AskUserQuestion` is DENIED. Make every decision yourself. Surface anything needing
+              human judgment in your final Issue comment, not mid-run.
+            - The SDK splits Bash on `|`, `>`, `2>&1`, `&&`, `;` and each segment must be
+              allowlisted. Avoid pipes/redirects — prefer the Read/Grep/Glob tools, or single
+              commands like `git push origin <branch>` (no `2>&1 | tail`).
+            - Push only to the PR's own `claude/issue-...` branch via `git push origin <branch>`.
+              NEVER `git push origin main` (denied).
+
+            ## CRITICAL: restore .claude/ after any `git checkout <branch>`
+
+            Setup force-restores .claude/, CLAUDE.md, .husky/ from origin/main (PR head is
+            untrusted). But `git checkout <branch>` overwrites the working tree with that
+            branch's versions, including a stale/narrower allowlist. IMMEDIATELY after any
+            `git checkout -b claude/issue-...` or branch switch, run:
+
+                git checkout origin/main -- .claude/ CLAUDE.md .husky
+
+            This restores main's pinned settings.json (the allowlist you need to push, comment,
+            and run tools) without changing your current branch. Without it, the SDK enforces
+            the branch's older permission set and `git push origin <branch>` is denied.
+
+            ## Staging discipline (don't `git add .`)
+
+            After the restore above, those files show MODIFIED in `git status`; `npm ci`/`npm test`
+            may churn `package-lock.json`. None belong in the commit. Stage ONLY your intentional
+            edits by explicit path (`git add src/<f>.ts src/<f>.test.ts`).
+            NEVER `git add .` or `git add -A`.
+
+            ## Budget discipline — be decisive, skip ceremony
+
+            You have 80 turns. SKIP TodoWrite / TaskCreate / TaskUpdate for single-issue work —
+            hold the plan in your head. SKIP conversational narration between tool calls (each
+            text turn costs a turn). If you reach turn ~70 without committing, STOP further
+            checks and run commit + push + PR + comment immediately — a landed partial beats an
+            "almost done" the human never sees.
+
+            ## Required: post a final `gh issue comment` before ending
+
+            BEFORE the session ends — success, partial, or blocked — ALWAYS post a result comment
+            to Issue #${{ env.ISSUE_NUMBER }}. The SDK's final text does NOT auto-mirror to
+            GitHub. State: what changed (paths), commit SHA + PR # if pushed, and any blocker.
+            End the comment with the footer line:
+            `🤖 Generated by Claude Code (autonomous backlog worker)`.
+
+            There are TWO closing steps — complete BOTH before ending. On SUCCESS (PR opened),
+            after the comment also run
+            `gh issue edit ${{ env.ISSUE_NUMBER }} --remove-label claude-implementing`
+            (the open PR is now the single-flight guard). Do not end the turn after only the comment.

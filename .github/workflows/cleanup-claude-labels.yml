@@ -1,0 +1,74 @@
+name: Cleanup Claude Labels on PR Close
+
+# Removes claude-ready and claude-implementing labels from Issues linked to an
+# autonomous-worker PR (branch starts with `claude/`) when the PR is closed —
+# whether merged or closed-without-merge. Without this, a closed-without-merge
+# PR leaves the Issue open with claude-ready still on, and the worker would
+# pick it up again.
+#
+# Linked Issues are detected via "Closes #N" in the PR body (GitHub's
+# closingIssuesReferences API). For merged PRs the Issue auto-closes anyway;
+# label removal is cosmetic but tidy. For closed-not-merged PRs the label
+# removal is the actual safety mechanism.
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  cleanup-labels:
+    if: startsWith(github.head_ref, 'claude/')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Remove claude labels from linked issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GH_REPO lets `gh` skip the git-remote-discovery fallback that otherwise
+          # tries `git config --get remote.origin.url` and fails with
+          # `fatal: not a git repository` when no checkout step is present.
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+        run: |
+          set -euo pipefail
+
+          # Path 1: GitHub-native closingIssuesReferences (matches "Closes #N" / "Fixes #N" / "Resolves #N").
+          LINKED_ISSUES=$(gh pr view "$PR_NUMBER" \
+            --json closingIssuesReferences \
+            --jq '.closingIssuesReferences[].number')
+
+          # Path 2 (fallback): parse PR body for "closes #N" wording the GitHub parser would
+          # NOT pick up (case-insensitive, no trailing "Fixes:" prefix etc.). Matches any
+          # `#NNN` token following the word "closes" within 30 chars. Drops duplicates against Path 1.
+          # Without this, a PR with a malformed "Closes" line leaves the source Issue's
+          # claude-ready label stuck forever, and the next worker run never picks the Issue up again.
+          # Word-anchored: `\bcloses\b` prevents "discloses #N" / "encloses #N" false-positive matches.
+          # grep -P enables Perl-compatible regex on GNU grep (ubuntu-latest).
+          BODY_ISSUES=$(gh pr view "$PR_NUMBER" --json body --jq '.body' \
+            | grep -iPo '\bcloses\b[[:space:]]+([a-z]+[[:space:]]+)?#[0-9]+' \
+            | grep -Eo '#[0-9]+' \
+            | tr -d '#' \
+            || true)
+
+          ALL_ISSUES=$(printf '%s\n%s\n' "$LINKED_ISSUES" "$BODY_ISSUES" | sort -u | grep -v '^$' || true)
+
+          if [ -z "$ALL_ISSUES" ]; then
+            echo "PR #$PR_NUMBER has no closing references in either GitHub-native or body-parse form — nothing to clean."
+            exit 0
+          fi
+
+          echo "PR #$PR_NUMBER closed (merged=$PR_MERGED). Cleaning labels on linked issues: $(echo $ALL_ISSUES | tr '\n' ' ')"
+
+          for ISSUE in $ALL_ISSUES; do
+            echo "  Cleaning Claude labels on issue #$ISSUE"
+            # --remove-label is idempotent: succeeds even if label isn't present.
+            # Combined --remove-label flags in one call to minimize API requests.
+            gh issue edit "$ISSUE" \
+              --remove-label "claude-ready" \
+              --remove-label "claude-implementing" \
+              --remove-label "claude-blocked" \
+              || echo "    (some labels may not have been present; non-fatal)"
+          done

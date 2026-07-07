@@ -1,0 +1,98 @@
+name: Reap Stale claude-implementing Labels
+
+# Every-6h cron: finds Issues with `claude-implementing` AND last-updated > 3h ago
+# AND no open `claude/issue-<N>-*` branch, then swaps the label to `claude-blocked`
+# with a triage comment. Catches worker crashes that exited before applying the
+# HALT lifecycle swap defined in .claude/routines/autonomous-backlog.md.
+#
+# Cadence + cutoff are tuned for the event-driven worker (claude-autonomous.yml):
+# runs finish in minutes (bounded by --max-turns), so a claimed Issue still un-PR'd
+# after 3h is unambiguously crashed AND it holds a concurrency slot + the single-flight
+# lock the whole time, so reaping it faster unblocks the queue. The open-PR skip guard
+# below still protects a legitimately mid-flight run that already opened its PR.
+#
+# Without this, a crashed run leaves `claude-implementing` on indefinitely and the
+# single-flight guard permanently skips the Issue — a silent stall.
+
+on:
+  schedule:
+    # Every 6 hours — fast enough to free a crashed worker's concurrency slot.
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  reap:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Swap stale claude-implementing to claude-blocked
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Cutoff: Issues not updated for 3h are presumed crashed/stuck (event-driven
+          # worker runs finish in minutes; the open-PR guard protects real mid-flight runs).
+          CUTOFF=$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          echo "Cutoff for stale claude-implementing: $CUTOFF"
+
+          # Single source of truth for the list cap — the telemetry check below
+          # reads the same variable, so a future bump can't silently drift the two apart.
+          LIMIT=50
+
+          CANDIDATES=$(gh issue list \
+            --label "claude-implementing" \
+            --state open \
+            --json number,updatedAt,title \
+            --limit "$LIMIT")
+
+          CANDIDATE_COUNT=$(echo "$CANDIDATES" | jq 'length')
+
+          # Cap telemetry: exactly-at-cap means the list may be truncated — stuck Issues
+          # beyond the first $LIMIT would be silently missed. claude-implementing should
+          # rarely exceed single digits, so hitting the cap signals a loop / label-clear bug.
+          if [ "$CANDIDATE_COUNT" -eq "$LIMIT" ]; then
+            echo "::warning::claude-implementing list hit the --limit $LIMIT cap — results may be truncated and later stuck Issues missed. Investigate the label flood and raise the limit."
+          fi
+
+          if [ "$CANDIDATE_COUNT" -eq 0 ]; then
+            echo "No claude-implementing issues — nothing to reap."
+            exit 0
+          fi
+
+          STALE=$(echo "$CANDIDATES" | jq -r --arg cutoff "$CUTOFF" \
+            '.[] | select(.updatedAt < $cutoff) | .number')
+
+          if [ -z "$STALE" ]; then
+            echo "All claude-implementing issues updated within the last 3h — nothing to reap."
+            exit 0
+          fi
+
+          for ISSUE in $STALE; do
+            # Skip if an open worker PR exists for this Issue — the worker is
+            # legitimately mid-flight (rare but possible: PR opened but cleanup
+            # hadn't fired yet).
+            OPEN_PR=$(gh pr list --state open --json number,headRefName \
+              --jq ".[] | select(.headRefName | startswith(\"claude/issue-${ISSUE}-\")) | .number" \
+              | head -1)
+            if [ -n "$OPEN_PR" ]; then
+              echo "Issue #$ISSUE has open PR #$OPEN_PR — skipping reap (legitimately in flight)."
+              continue
+            fi
+
+            echo "Reaping stale Issue #$ISSUE (no open PR, updated > 3h ago)."
+            gh issue edit "$ISSUE" \
+              --remove-label "claude-implementing" \
+              --add-label "claude-blocked" \
+              || { echo "    Label swap failed for #$ISSUE (non-fatal)"; continue; }
+
+            gh issue comment "$ISSUE" --body "♻️ Auto-reaped by \`reap-stale-implementing.yml\` — \`claude-implementing\` label has been on this Issue for >3h with no open worker PR. The worker run likely crashed before applying the HALT lifecycle swap. Labeled \`claude-blocked\` for human triage. Re-add \`claude-ready\` (and remove \`claude-blocked\`) once the Issue is unstuck.
+
+          🤖 Reaper workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              || echo "    Triage comment failed for #$ISSUE (non-fatal)"
+          done
+
+          echo "Reap pass complete."

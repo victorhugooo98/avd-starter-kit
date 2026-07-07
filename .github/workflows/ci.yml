@@ -1,0 +1,73 @@
+name: CI
+
+# Runs on PRs AND on the merge queue's merge_group. Push-to-main does NOT trigger CI:
+# main is a downstream consumer of PRs that have already passed CI, so rerunning on the
+# merge commit is redundant Actions minutes. Verification happens at the PR boundary.
+#
+# `merge_group:` is REQUIRED once a GitHub merge queue is enabled on main: the queue
+# runs the required checks (Lint·Build·Test + Repo hygiene) against the temporary
+# merge-group ref before merging, so these jobs must trigger on that event too — else
+# the queue stalls waiting for checks that never run.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+
+jobs:
+  ci:
+    name: Lint · Build · Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check + Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+  # Lightweight repo-infrastructure guards — no npm install, pure bash + gh.
+  hygiene:
+    name: Repo hygiene (labels)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Required labels exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Workflows + the worker contract reference these labels; a missing one
+          # breaks silently (e.g. the tier:dep-bump escape valve in
+          # verify-adversarial.yml is unusable until the label exists).
+          REQUIRED="claude-ready claude-implementing claude-blocked tier:trivial tier:standard tier:cross-cutting tier:dep-bump P0 P1 P2 P3 domain:store domain:ui domain:data domain:engine domain:tests domain:meta domain:migration claude-automerge-ok"
+          EXISTING=$(gh label list --limit 100 --json name --jq '.[].name')
+          MISSING=0
+          for L in $REQUIRED; do
+            if ! echo "$EXISTING" | grep -qxF "$L"; then
+              echo "::error::Required label '$L' does not exist — workflows/docs reference it. Create it: gh label create \"$L\""
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All required labels exist."

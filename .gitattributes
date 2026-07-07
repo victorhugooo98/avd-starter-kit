@@ -1,0 +1,5 @@
+# Keep shell scripts and workflow YAML as LF regardless of core.autocrlf.
+# A CRLF *.sh converts on checkout and breaks Git-Bash / CI runners; CRLF in
+# workflow YAML can trip strict parsers. Pin both to LF.
+*.sh  text eol=lf
+*.yml text eol=lf

@@ -1,0 +1,106 @@
+name: Verify Adversarial Review
+
+# Enforces the "adversarial review must actually run" discipline at the PR boundary.
+# Fires only on worker PRs (head branch `claude/issue-<N>-*`) — human-driven PRs are
+# trusted to have run their review under the project's development methodology and use
+# a bundle-shaped format that this workflow's regex does NOT attempt to parse.
+#
+# Checks:
+#   1. PR body contains an "Adversarial Review" section with P0/P1/P2/P3 counts.
+#   2. P0 count is 0 (a P0 must be fixed in-diff before commit).
+#   3. `package-lock.json` is not in the diff (the worker contract mandates `npm ci`; a
+#      lockfile change signals `npm install` was used). Override by labeling the PR
+#      `tier:dep-bump`.
+#
+# Findings live in the PR body (NOT in a shared backlog file) — worker PRs are DECOUPLED
+# from any backlog file to stop parallel PRs colliding on it. This gate reads the PR body only.
+#
+# Parsing logic (section detection, count extraction) lives in
+# .github/scripts/parse-adversarial-body.sh so the regexes are offline-testable —
+# .github/scripts/test-adv-parser.sh pins every body shape this parser has broken on,
+# and the ci.yml hygiene job runs it on every PR.
+#
+# NOTE: the test harness (.github/scripts/test-adv-parser.sh) is an ADVANCED EXTRA that
+# is NOT shipped in this starter kit — the parser script itself IS included and works
+# standalone. If you want the ci.yml hygiene job's "parser harness" step to pass, either
+# add your own harness or remove that step from ci.yml (see workflows/README.md).
+#
+# Failure means the PR body has no parseable Adversarial Review section, or claims an
+# unfixed P0, or churns package-lock.json — any of which means review discipline was
+# skipped and the PR is not ready to merge.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  verify-adversarial:
+    if: startsWith(github.head_ref, 'claude/issue-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check PR body adversarial summary (section + counts + P0 + lockfile)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          BODY=$(gh pr view "$PR_NUMBER" --json body --jq '.body')
+
+          # Steps 1+2 (section detection + P0-P3 count extraction) live in the
+          # extracted parser script so the regexes are offline-testable. Full regex
+          # rationale + breakage history is documented inline in the script.
+          set +e
+          COUNTS=$(echo "$BODY" | bash .github/scripts/parse-adversarial-body.sh counts)
+          PARSE_RC=$?
+          set -e
+
+          # 12 = no section, 13 = unparseable (script's semantic codes sit off
+          # bash-reserved values so a script syntax error — bash exit 2 — can't
+          # masquerade as "no section"; it falls to the generic branch instead).
+          if [ "$PARSE_RC" -eq 12 ]; then
+            echo "::error::PR body has no Adversarial Review section. Every worker PR must include a fresh-agent review summary with P0/P1/P2/P3 counts. Add one and push again."
+            exit 1
+          elif [ "$PARSE_RC" -ne 0 ]; then
+            echo "::error::PR body has an Adversarial Review section but P0/P1/P2/P3 counts could not be parsed. Use the prose form 'P0: N  P1: N  P2: N  P3: N', a markdown table with rows | P0 | N |, or a one-marker-per-line list ('- **P0**: N')."
+            exit 1
+          fi
+
+          # COUNTS is "P0=N P1=N P2=N P3=N" — digits-only by construction (the
+          # script extracts via anchored grep), so eval is injection-safe.
+          eval "$COUNTS"
+
+          TOTAL=$((P0 + P1 + P2 + P3))
+          echo "Claimed findings: P0=$P0 P1=$P1 P2=$P2 P3=$P3 (total $TOTAL)"
+
+          # Step 3: a P0 finding always blocks merge.
+          if [ "$P0" -gt 0 ]; then
+            echo "::error::PR claims $P0 P0 finding(s). A P0 must be fixed in the same diff before commit. If the P0 is genuinely WITHDRAWN, update the count."
+            exit 1
+          fi
+
+          echo "Claimed findings recorded in PR body (backlog decoupled — no row cross-check)."
+
+          # Step 4: package-lock.json must not be in the diff (the worker contract
+          # mandates `npm ci`, lockfile-immutable). Override via `tier:dep-bump` label
+          # for intentional dependency bumps. The label is read straight from the API.
+          DEP_BUMP_LABEL=$(gh pr view "$PR_NUMBER" --json labels --jq '.labels[].name' | grep -c '^tier:dep-bump$' || true)
+          if [ "$DEP_BUMP_LABEL" -eq 0 ]; then
+            # Use the merge base, not main, so the check is correct on a PR built on
+            # an older snapshot of main.
+            BASE_SHA=$(gh pr view "$PR_NUMBER" --json baseRefOid --jq '.baseRefOid')
+            LOCKFILE_DIFF_LINES=$(git diff "$BASE_SHA"...HEAD -- package-lock.json | wc -l)
+            if [ "$LOCKFILE_DIFF_LINES" -gt 0 ]; then
+              echo "::error::package-lock.json changed in this PR. The worker contract mandates `npm ci` (lockfile-immutable). If this is an intentional dependency bump, add the `tier:dep-bump` label. Otherwise revert the lockfile: `git checkout main -- package-lock.json` and re-push."
+              exit 1
+            fi
+          fi
+
+          echo "Adversarial review verification: OK."

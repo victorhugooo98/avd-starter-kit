@@ -1,0 +1,128 @@
+name: Claude Capacity Pump
+
+# When a worker PR (branch claude/issue-*) closes, a concurrency slot frees. The
+# event-driven worker (claude-autonomous.yml) fires on the `claude-ready` LABEL
+# event, so an Issue deferred at the gate (cap OR daily ceiling) has no event to
+# re-drive it once that label event is consumed. This pump re-fires the oldest queued
+# Issue(s) — up to the number of free slots (WORKER_CONCURRENCY − in-flight) — the instant
+# a slot frees (the pull_request:closed trigger).
+#
+# Daily-ceiling self-heal: if the worker hits WORKER_DAILY_MAX and every open worker PR
+# drains before the 00:00 UTC ceiling reset, the queue deadlocks — no PR closes (so the
+# pump never fires), and the consumed `claude-ready` events do not replay. The `schedule`
+# cron below (just after the reset) re-evaluates the queue as a backstop. It is ADDITIVE:
+# the human re-label path (a `labeled` event from a real account fires the worker
+# DIRECTLY, not via this pump) and `gh workflow run` are unaffected.
+#
+# It dispatches the worker via `workflow_dispatch` (gh workflow run) — NOT by
+# re-adding the claude-ready label. A label edit made with GITHUB_TOKEN does NOT
+# create a new workflow run (GitHub recursion-prevention); workflow_dispatch is the
+# documented exception that fires even from GITHUB_TOKEN.
+#
+# Plain bash + gh (GITHUB_TOKEN) — not subject to the settings.json allowlist.
+# Pump runs serialize via the workflow `concurrency` group below (cancel-in-progress:
+# false), so a PR-close burst — or a PR-close racing the daily cron — queues rather than
+# double-dispatching; each queued run re-reads fresh in-flight state before dispatching.
+# (Worker-side, the per-Issue concurrency group is the final dedupe backstop.)
+
+on:
+  pull_request:
+    types: [closed]
+  # Backstop for the daily-ceiling-reset deadlock described above. 00:05 UTC daily —
+  # just after the worker's daily-PR counter rolls over at 00:00 UTC.
+  schedule:
+    - cron: '5 0 * * *'
+  # Manual re-drive of the oldest queued Issue without touching labels.
+  workflow_dispatch:
+
+# Serialize pump runs so concurrent triggers (PR-close burst, cron vs PR-close) queue and
+# each re-evaluates fresh state, instead of racing to dispatch the same candidates.
+concurrency:
+  group: capacity-pump
+  cancel-in-progress: false
+
+jobs:
+  pump:
+    # pull_request path: only worker-PR closes free a slot — non-issue claude branches
+    # and other branches (e.g. chore/*) do not affect the cap, so gate on the head ref.
+    # schedule/workflow_dispatch path: always evaluate (github.head_ref is empty off a
+    # pull_request event, so the startsWith below is false for those triggers).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'claude/issue-')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write       # gh workflow run (dispatch the worker)
+      contents: read       # gh workflow run resolves the workflow/default branch ref
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Re-fire next queued claude-ready Issue if a slot is free
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          # The default branch — passed to `gh workflow run --ref` so it does NOT query
+          # repository.defaultBranchRef (which GITHUB_TOKEN can't read → "Resource not
+          # accessible by integration", the original dispatch failure). pull_request /
+          # workflow_dispatch payloads carry repository.default_branch; a schedule event's
+          # payload does not, so fall back to github.ref_name (a scheduled run always runs
+          # on the default branch ref).
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+          WORKER_CONCURRENCY: ${{ vars.WORKER_CONCURRENCY }}
+          AUTOMATION_PAUSED: ${{ vars.AUTOMATION_PAUSED }}
+        run: |
+          set -euo pipefail
+
+          if [ "${AUTOMATION_PAUSED:-}" = "true" ]; then
+            echo "AUTOMATION_PAUSED=true — not pumping."
+            exit 0
+          fi
+          CAP="${WORKER_CONCURRENCY:-2}"
+
+          # Re-check the cap FIRST (mirror the gate's union count, fail-closed on error).
+          # If two PRs close at once, two pump runs fire; this guard stops them
+          # over-firing past the cap.
+          PR_JSON=$(gh pr list --state open --limit 100 --json headRefName) || { echo "gh pr list failed — skipping pump."; exit 0; }
+          IMPL_JSON=$(gh issue list --label claude-implementing --state open --limit 100 --json number) || { echo "gh issue list failed — skipping pump."; exit 0; }
+          PR_ISSUES=$(echo "$PR_JSON" | jq -r '.[].headRefName | select(startswith("claude/issue-")) | ltrimstr("claude/issue-") | split("-")[0]')
+          IMPL_ISSUES=$(echo "$IMPL_JSON" | jq -r '.[].number')
+          INFLIGHT=$(printf '%s\n%s\n' "$PR_ISSUES" "$IMPL_ISSUES" | awk 'NF' | sort -u | wc -l | tr -d ' ')
+          echo "In-flight units: $INFLIGHT (cap $CAP)"
+          if [ "$INFLIGHT" -ge "$CAP" ]; then
+            echo "No free slot ($INFLIGHT >= $CAP) — nothing to pump."
+            exit 0
+          fi
+          SLOTS=$(( CAP - INFLIGHT ))
+          echo "Free slots to fill: $SLOTS"
+
+          # Candidate queue: claude-ready, lacks claude-implementing AND claude-blocked,
+          # oldest first.
+          CANDIDATES=$(gh issue list --label claude-ready --state open --limit 100 \
+            --json number,labels,createdAt \
+            --jq '[.[] | select(([.labels[].name] | (index("claude-implementing") or index("claude-blocked"))) | not)]
+                  | sort_by(.createdAt) | .[].number') \
+            || { echo "gh issue list (candidates) failed — skipping pump."; exit 0; }
+
+          # Dispatch the oldest candidates that do NOT already have an open claude/issue-N PR
+          # (claude-ready is only removed at PR *close*, so an in-flight Issue still matches the
+          # candidate filter — skipping it avoids re-dispatch-forever / starving the real next
+          # Issue). Fill UP TO $SLOTS so a drained queue refills to the full cap in ONE tick
+          # instead of one-issue-per-trigger. Over-dispatch is safe: the worker gate (concurrency
+          # cap + daily ceiling) re-defers any excess — it is the budget enforcer, not this pump.
+          DISPATCHED=0
+          for c in $CANDIDATES; do
+            if [ "$DISPATCHED" -ge "$SLOTS" ]; then
+              break
+            fi
+            if printf '%s\n' "$PR_ISSUES" | grep -qx "$c"; then
+              continue   # already has an open PR — not a free slot to fill
+            fi
+            echo "Re-firing Issue #$c (trigger: ${{ github.event_name }}; slot $((DISPATCHED + 1))/$SLOTS, in-flight $INFLIGHT, cap $CAP)."
+            # workflow_dispatch fires even from GITHUB_TOKEN (recursion-prevention exception).
+            # --ref avoids the default-branch API lookup that GITHUB_TOKEN can't do.
+            gh workflow run claude-autonomous.yml --ref "$DEFAULT_BRANCH" -f issue_number="$c" \
+              || echo "::warning::dispatch failed for #$c — continuing (Issue keeps claude-ready; next trigger retries)."
+            DISPATCHED=$(( DISPATCHED + 1 ))
+          done
+
+          if [ "$DISPATCHED" -eq 0 ]; then
+            echo "No queued claude-ready Issue without an open PR to re-fire."
+          fi
