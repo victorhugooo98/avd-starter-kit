@@ -162,6 +162,8 @@ Rules for a high-signal gotcha list:
 
 The lessons audit trail lives in `.claude/lessons/log.md`. When a pattern appears in 2+ prior sessions without a corresponding gotcha entry, `/learn` auto-promotes it on the next occurrence regardless of this session's classification. Recurrence is evidence the filter is failing, not that the pattern is minor.
 
+**Outcomes per gotcha** (`.claude/lessons/gotcha-outcomes.md`): a mistake an existing gotcha already covered is a *miss* for that gotcha, recorded under its section, never skipped as "already known". Two misses mean the prose has failed: the rule gets a writer (test, hook, command step) or is closed with a reason. New gotchas also record **Predicts** (what should stop happening) and **Kind** (project-fact / harness-behavior / model-behavior); after a model change, re-test the model-behavior ones. Adapted from Self-Improvement Memory (arXiv 2611.18856).
+
 **Communication pattern memory** (`/friction-learn` → feedback memories):
 After sessions with back-and-forth friction (wrong assumptions acted on, scope redirections, annotation dumps processed as task lists), `/friction-learn` extracts the communication pattern and writes a feedback memory. These govern a pre-flight checklist — conditions checked before acting on any request that matches a known friction pattern.
 
@@ -172,7 +174,7 @@ The Learning Loop is how AVD compounds over time. After enough sessions, the AI'
 Gotchas are only useful if the list remains readable. At ~30–40 entries, each entry gets appropriate attention. Past ~50–60, attention dilutes. Every ~10 releases, run a retirement audit:
 
 1. Read all Common Gotchas entries.
-2. For each, scan `.claude/lessons/log.md` for its last appearance.
+2. For each, read its section in `.claude/lessons/gotcha-outcomes.md` (misses, Kind) and scan `.claude/lessons/log.md` for its last appearance. A gotcha with recent misses is firing, not stale.
 3. Entries that haven't fired in 10+ releases AND guard against code patterns that no longer exist in the codebase are candidates for removal or consolidation.
 4. Surface candidates to the maintainer. Only the maintainer removes gotchas — the AI proposes, the human decides.
 

@@ -38,9 +38,12 @@ For each fix found, classify it:
 | **TYPO** | Simple misspelling, wrong variable name, copy-paste error | SKIP — not worth a gotcha |
 | **ONE-OFF** | Bug specific to this feature's unique logic | SKIP — won't recur |
 | **PATTERN** | Mistake that any future implementation could repeat | CANDIDATE for the project guide |
-| **KNOWN** | Already covered by an existing Common Gotcha | SKIP — already taught |
+| **KNOWN** | Already covered by an existing Common Gotcha | **A MISS for that gotcha** — record it (Step 2b), never skip |
 
-Only **PATTERN** classifications proceed to Step 2.
+**PATTERN** and **KNOWN** proceed to Step 2. A KNOWN fix is not "already taught": the gotcha
+existed and the mistake happened anyway, which is the only measured outcome a gotcha ever
+gets. Recording an accepted fix's *failed* outcomes is what made full improvement memory beat
+root-cause-only memory in arXiv 2611.18856 (Self-Improvement Memory).
 
 ### 1c. Pattern detection heuristics
 
@@ -61,7 +64,7 @@ Read the current `## Common Gotchas` section in the project guide (at the repo r
 
 For each PATTERN candidate from Step 1:
 1. Check if an existing gotcha already covers it (even partially)
-2. If **fully covered** → SKIP, mark as KNOWN
+2. If **fully covered** → mark as KNOWN and record a MISS (Step 2b)
 3. If **partially covered** → flag for STRENGTHENING (amend the existing gotcha with the new specificity)
 4. If **not covered** → flag for NEW ENTRY
 
@@ -75,6 +78,38 @@ Also check any design/reference docs (`docs/`) — if the pattern is a design-le
 
 The recurrence threshold is the strongest promotion signal available — it overrides the normal classification rules.
 
+### Step 2b — Record misses (KNOWN that recurred anyway)
+
+Per-gotcha outcomes live in `.claude/lessons/gotcha-outcomes.md`, one `## N. <title>` section
+per gotcha (create the section on first need; keep the project guide's gotcha lines short —
+it is paid at every cold start). For every KNOWN candidate, append under that gotcha's section:
+
+```
+- YYYY-MM-DD · missed · <commit SHA or session> · <what recurred, one line>
+- YYYY-MM-DD · fired · <commit SHA or session> · <what it caught before commit>
+```
+
+`missed` = the mistake reached a fix cycle with the gotcha in force. `fired` = the gotcha is
+what caught it before the commit: a prevention, not a miss. Keep exactly this shape so a
+script can count it.
+
+Then count the `missed` lines since the last `closed` line:
+
+- **1 miss** → strengthen the gotcha (Step 3) if the miss reveals a new angle; otherwise the line alone is the record.
+- **2+ misses** → the prose has failed twice; **another sentence is not a fix**. The
+  rationale may still be right while the implementation must change: give the rule a WRITER
+  (a test, hook, lint rule, or a command step) and add ``**Mechanism:** `<path>` `` to the
+  section. Building it is a NEW change with its own spec stub and `/adversarial-review`
+  before its commit; `/learn`'s autonomy does not waive that. If no mechanism is possible,
+  add `- YYYY-MM-DD · closed · — · <reason>`.
+
+**`closed` ends the escalation, never the gotcha** (Design principle 3: only the user
+deletes one). The count restarts after it, so two NEW misses escalate again.
+
+Step 7's report MUST list every section with 2+ misses and neither line. *(TODO(kit): if
+your project has a test runner, make this a test that fails the build — a report line is
+prose too. Reference implementation: Caelumora's `claudeMdShape.test.ts`, `simFieldViolations`.)*
+
 ---
 
 ## Step 3 — Draft lessons
@@ -85,6 +120,19 @@ For each new or strengthened gotcha, draft the entry:
 ```
 N. **[Short title]**: [Concrete instruction — what to do or not do]. [Why — the failure mode if ignored].
 ```
+
+Every NEW gotcha also gets a section in `.claude/lessons/gotcha-outcomes.md` carrying:
+
+```
+**Predicts:** <what stops happening if this rule works — concrete enough that a recurrence is recognisable as a miss>
+**Kind:** project-fact | harness-behavior | model-behavior (<model ID at origin>)
+```
+
+- `project-fact` — true of this repo's code or data whatever model reads it.
+- `harness-behavior` — true of the tooling: git, the agent CLI, hooks, CI, the OS.
+- `model-behavior` — compensates for how the CURRENT model tends to act. **Re-test these after
+  a model change**; the other two kinds transfer as-is. (SIM's cross-model finding: interface
+  facts carried over, while model-specific repairs started below the seed on a new model.)
 
 ### Rules for good gotchas:
 - **Concrete, not vague**: "Use `getById()` not `RECORD[id]`" beats "Be careful with lookups"
@@ -120,7 +168,7 @@ Append to `.claude/lessons/log.md` (create if it doesn't exist). This is the aud
 ```markdown
 ## [DATE] — [feature-name]
 
-### Patterns found: N | New gotchas: N | Strengthened: N | Already known: N
+### Patterns found: N | New gotchas: N | Strengthened: N | Missed: N | Fired: N
 
 #### New gotchas added:
 - **Gotcha #N — [title]**: [one-line summary of the mistake and fix]
@@ -128,8 +176,8 @@ Append to `.claude/lessons/log.md` (create if it doesn't exist). This is the aud
 #### Strengthened gotchas:
 - **Gotcha #N — [title]**: [what was added]
 
-#### Already known (no action):
-- **Gotcha #N — [title]**: [the existing gotcha that covered it]
+#### Missed (gotcha existed, mistake recurred — Step 2b):
+- **Gotcha #N — [title]**: [what recurred] · misses now: N · [strengthened | mechanism added: <path> | closed: <reason>]
 
 #### Skipped (one-offs / typos):
 - [brief description of each skipped fix and why it was classified as non-pattern]
@@ -178,7 +226,8 @@ Fixes harvested:     N total
   Typos:             N (skipped)
   One-offs:          N (skipped)
   Patterns:          N
-  Already known:     N
+  Missed (KNOWN):    N (each recorded in .claude/lessons/gotcha-outcomes.md)
+  2+ misses, unresolved: [#N, ...] or none
 
 Project-guide changes:
   New gotchas:       N added (#X, #Y, ...)
@@ -215,3 +264,5 @@ Logged to .claude/lessons/log.md for the record.
 4. **The log is the memory**: `.claude/lessons/log.md` lets future `/learn` invocations see recurrence. A pattern logged twice but not yet in the project guide gets auto-promoted on the third occurrence.
 
 5. **Teach the specific, not the general**: "Always run tests" is useless. "After changing the core pipeline, verify the precedence chain in tests" is actionable.
+
+6. **A gotcha's outcomes live WITH the gotcha**: the session log is chronological, so a miss recorded only there is never summed per rule. `.claude/lessons/gotcha-outcomes.md` is the per-rule record; the log line is the audit trail.
